@@ -32,6 +32,42 @@ CREATE TABLE IF NOT EXISTS switchover_log (
     created_at   timestamptz NOT NULL DEFAULT now()
 );
 
+-- 写围栏对象与旧主保持同构（该库转正后围栏默认不武装，仅为结构一致/便于重置）
+CREATE TABLE IF NOT EXISTS write_fence (
+    id          int PRIMARY KEY DEFAULT 1,
+    fenced      boolean NOT NULL DEFAULT false,
+    since_round int,
+    CONSTRAINT write_fence_singleton CHECK (id = 1)
+);
+INSERT INTO write_fence(id, fenced) VALUES (1, false)
+ON CONFLICT (id) DO NOTHING;
+
+CREATE OR REPLACE FUNCTION reg_write_fence_guard() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM write_fence WHERE id = 1 AND fenced) THEN
+        RAISE EXCEPTION 'write fence is armed'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END $$;
+
+DO $$
+DECLARE t text;
+BEGIN
+    FOREACH t IN ARRAY ARRAY['pub_records', 'seq_ledger'] LOOP
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_trigger
+            WHERE tgname = 'trg_reg_write_fence_' || t
+        ) THEN
+            EXECUTE format(
+                'CREATE TRIGGER trg_reg_write_fence_%I '
+                'BEFORE INSERT OR UPDATE OR DELETE ON %I '
+                'FOR EACH ROW EXECUTE FUNCTION reg_write_fence_guard()', t, t);
+        END IF;
+    END LOOP;
+END $$;
+
 CREATE SUBSCRIPTION reg_sub
     CONNECTION 'host=db_primary port=5432 dbname=registry user=drill password=drill'
     PUBLICATION reg_pub

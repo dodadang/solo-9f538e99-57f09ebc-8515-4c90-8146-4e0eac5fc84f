@@ -1,12 +1,20 @@
-"""切主状态机。
+"""切主状态机（含在途请求登记与旧主写围栏）。
 
 状态流转：
-  idle（写旧主） --发起(deadline)--> waiting（停写，等订阅追平）
-  waiting --时限内追平--> success（禁用订阅、抬序列、写新主，永久锁定本轮结果）
-  waiting --超时--> timeout（恢复写旧主，永久锁定本轮结果；
-                              即使后来订阅追平，这轮也不再生效）
+  idle（写旧主） --发起(deadline)--> waiting（停写：立即拒绝新登记/取号，
+                                        已接单的在途请求登记在册）
+  waiting --时限内全部在途结清且订阅追平--> success（武装旧主围栏、禁用订阅、
+                                        抬序列，此后只写新主）
+  waiting --超时--> timeout（解除停写、恢复旧主接单，未结清请求可在旧主继续；
+                              本轮结果永久锁定，后来追平也不翻案）
 
-停写时长 = waiting 进入到终态落定之间的毫秒数，即网页上展示的“停写时长”。
+并发正确性三道闸：
+  1. 应用层在途登记：登记/取号请求在“接单”时即登记 inflight，结清（提交/回滚/
+     退回）后注销；waiting 期间新请求在发号前就被明确拒绝。
+  2. 切主等待：success 之前必须 inflight 清零（在途全部结清），等待时间计入
+     deadline，到期未清零则 timeout。
+  3. 旧主写围栏（DB 触发器）：success 落定瞬间武装，兜住“接单后挂起、切主
+     成功后才补写”的迟到请求——即使应用层闸门被绕过，旧主也落不了笔。
 """
 from __future__ import annotations
 
@@ -15,7 +23,6 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-import psycopg
 
 OLD_PRIMARY = "old_primary"
 NEW_PRIMARY = "new_primary"
@@ -27,6 +34,15 @@ def now_ms() -> int:
 
 def ts() -> str:
     return datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+@dataclass
+class InflightRequest:
+    """一笔已接单、尚未结清的登记/取号请求。"""
+    req_id: int
+    kind: str           # write / rollback_take
+    started_at: float   # time.monotonic()
+    detail: str
 
 
 @dataclass
@@ -55,6 +71,10 @@ class SwitchoverState:
         return self.phase != "waiting"
 
 
+class RejectedDuringStopWrite(Exception):
+    """停写窗口内的新请求：发号前明确退回。"""
+
+
 class SwitchoverManager:
     def __init__(self, primary, sub):
         self.p = primary
@@ -62,6 +82,46 @@ class SwitchoverManager:
         self.state = SwitchoverState()
         self._lock = threading.RLock()
         self._thread: threading.Thread | None = None
+        # 在途请求表：req_id -> InflightRequest
+        self._inflight: dict[int, InflightRequest] = {}
+        self._next_req_id = 0
+        # 每轮切主开始时记下在途快照的条件变量，供后台线程等待结清
+        self._cond = threading.Condition(self._lock)
+
+    # ---------- 在途请求登记 ----------
+    def begin_request(self, kind: str, detail: str = "") -> int:
+        """请求接单入口。停写窗口（waiting）内一律在发号前明确拒绝。
+        返回在途 req_id；调用方结清后必须调用 end_request。"""
+        with self._lock:
+            if self.state.phase == "waiting":
+                raise RejectedDuringStopWrite(
+                    f"切主停写窗口（第 {self.state.round_no} 轮 waiting）："
+                    "新登记/取号在发号前退回，请等切主落定后重试"
+                )
+            self._next_req_id += 1
+            req_id = self._next_req_id
+            self._inflight[req_id] = InflightRequest(
+                req_id=req_id, kind=kind, started_at=time.monotonic(), detail=detail
+            )
+            return req_id
+
+    def end_request(self, req_id: int) -> None:
+        """请求结清（提交/回滚/失败退回都算）：注销在途并唤醒等待者。"""
+        with self._lock:
+            self._inflight.pop(req_id, None)
+            self._cond.notify_all()
+
+    def inflight_snapshot(self) -> list[dict]:
+        with self._lock:
+            return [
+                {"req_id": r.req_id, "kind": r.kind,
+                 "age_ms": int((time.monotonic() - r.started_at) * 1000),
+                 "detail": r.detail}
+                for r in self._inflight.values()
+            ]
+
+    def _inflight_count(self) -> int:
+        return len(self._inflight)
 
     # ---------- 查询 ----------
     def snapshot(self) -> dict:
@@ -81,6 +141,8 @@ class SwitchoverManager:
                 "detail": st.detail,
                 "writer": st.writer,
                 "accepting_writes": st.accepting_writes,
+                "inflight_count": len(self._inflight),
+                "inflight": self.inflight_snapshot(),
                 "history": list(st.history),
                 "last_error": st.last_error,
             }
@@ -110,7 +172,11 @@ class SwitchoverManager:
             st.sub_lsn_at_end = None
             st.max_issued = None
             st.next_id_promised = None
-            st.detail = f"第 {round_no} 轮切主发起：停止向旧主写入，等待订阅库在 {deadline_ms}ms 内追平"
+            waiting = self._inflight_count()
+            st.detail = (
+                f"第 {round_no} 轮切主发起：停止接单，等待订阅库在 {deadline_ms}ms 内追平；"
+                f"发起时仍有 {waiting} 笔在途请求须先结清（等待计入时限）"
+            )
             st.last_error = ""
 
         self._thread = threading.Thread(
@@ -144,28 +210,46 @@ class SwitchoverManager:
         deadline = begin + deadline_ms
         caught = False
         last_sub_lsn = None
+        inflight_seen = -1
         while True:
-            # 追平判定以数据级一致性为准（权威标准）：
+            # 条件 1：所有已接单请求必须结清（inflight 清零）。等待在途的时间
+            # 与等复制追平共用同一个 deadline——到期未结清即超时，不额外加时。
+            with self._lock:
+                inflight_now = self._inflight_count()
+            if inflight_now != inflight_seen:
+                inflight_seen = inflight_now
+
+            # 条件 2：追平判定以数据级一致性为准（权威标准）：
             #   两库记录数、记录 id 集合、最大已发号（含回滚）全部一致。
             # LSN 仅作辅助展示：srsublsn 只标记最后一笔已回放事务，
             # 而 pg_current_wal_lsn 还包含业务事务之后的系统 WAL，二者不保证相等，
             # 因此不能把 “sub_lsn >= current_lsn” 作为必要条件。
+            data_caught = False
             try:
                 last_sub_lsn = self.s.subscription_lsn()
-                if (
-                    self.p.count_records() == self.s.count_records()
+                data_caught = (
+                    inflight_now == 0
+                    and self.p.count_records() == self.s.count_records()
                     and self.p.max_issued() == self.s.max_issued()
                     and self._record_id_sets_equal()
-                ):
-                    caught = True
-                    break
+                    and self._ledger_sets_equal()
+                )
             except Exception as exc:  # 订阅被暂停/查询失败等情况
                 with self._lock:
                     self.state.last_error = f"追平核对异常: {exc}"
 
+            if data_caught:
+                caught = True
+                break
+
             if now_ms() >= deadline:
                 break
-            time.sleep(0.05)
+            # 在途未结清时用条件变量短等，结清即被唤醒；否则 50ms 轮询复制
+            with self._cond:
+                if inflight_now > 0:
+                    self._cond.wait(timeout=0.05)
+                else:
+                    time.sleep(0.05)
 
         elapsed = now_ms() - begin
         with self._lock:
@@ -176,7 +260,13 @@ class SwitchoverManager:
             st.sub_lsn_at_end = last_sub_lsn
 
             if caught:
-                self._finish_success(round_no, deadline_ms, elapsed, target_lsn)
+                # 进入收尾前再确认一次在途已清零（无新请求能在 waiting 进入）
+                if self._inflight_count() != 0:
+                    self._finish_timeout(
+                        round_no, deadline_ms, elapsed, target_lsn, last_sub_lsn
+                    )
+                else:
+                    self._finish_success(round_no, deadline_ms, elapsed, target_lsn)
             else:
                 self._finish_timeout(round_no, deadline_ms, elapsed, target_lsn, last_sub_lsn)
 
@@ -191,12 +281,15 @@ class SwitchoverManager:
             self.s.disable_subscription()
             # 抬升本库序列：新编号严格大于旧主发过的所有号（含回滚号）
             next_id = self.s.advance_sequence_to(max_issued)
+            # 武装旧主写围栏：此后迟到请求即便绕过应用层闸门也写不进旧主
+            self.p.arm_write_fence(round_no)
             st.phase = "success"
             st.ended_at = ts()
             st.max_issued = max_issued
             st.next_id_promised = next_id
             st.detail = (
-                f"第 {round_no} 轮切主成功：订阅已禁用，新主序列抬至 {max_issued}，"
+                f"第 {round_no} 轮切主成功：在途请求已全部结清，旧主写围栏已武装，"
+                f"订阅已禁用，新主序列抬至 {max_issued}，"
                 f"此后新编号从 {next_id} 开始（> 旧主全部已发号，含回滚号）"
             )
             self.s.append_switchover_log({
@@ -224,10 +317,11 @@ class SwitchoverManager:
         st = self.state
         st.phase = "timeout"
         st.ended_at = ts()
+        left = self._inflight_count()
         st.detail = (
             f"第 {round_no} 轮切主超时（时限 {deadline_ms}ms，实际等待 {elapsed}ms，"
-            f"停写点 {target_lsn}，订阅端 {sub_lsn}）：继续写旧主；"
-            "即使订阅后来追平，本轮切主也不再生效"
+            f"停写点 {target_lsn}，订阅端 {sub_lsn}，到期未结清在途 {left} 笔）："
+            "恢复旧主接单，未结清请求可在旧主继续；即使订阅后来追平，本轮切主也不再生效"
         )
         self.p.append_switchover_log({
             "round": round_no, "result": "timeout", "deadline_ms": deadline_ms,
@@ -255,6 +349,18 @@ class SwitchoverManager:
             s_ids = cur.fetchone()[0] or []
         return p_ids == s_ids
 
+    def _ledger_sets_equal(self) -> bool:
+        """两库 seq_ledger 取号台账的 (seq_value, kind) 集合必须完全一致——
+        报成功前，每一笔已发号（含 rolled_back）的台账都要在订阅库查得到。"""
+        def rows(db):
+            with db.conn() as c, c.cursor() as cur:
+                cur.execute(
+                    "SELECT array_agg((seq_value, kind) ORDER BY (seq_value, kind)) "
+                    "FROM seq_ledger"
+                )
+                return cur.fetchone()[0] or []
+        return rows(self.p) == rows(self.s)
+
     def reset(self) -> None:
         """演练重置：清两库业务数据、重建订阅、状态机归零。"""
         with self._lock:
@@ -277,6 +383,7 @@ class SwitchoverManager:
                 c.execute("CREATE PUBLICATION reg_pub FOR TABLE pub_records, seq_ledger")
                 c.commit()
             self.s.ensure_subscription(self.p.dsn)
+            self._inflight.clear()
             self.state = SwitchoverState()
 
     def current_writer_db(self):

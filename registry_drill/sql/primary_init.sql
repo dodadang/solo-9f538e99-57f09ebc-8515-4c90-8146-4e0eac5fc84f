@@ -43,3 +43,41 @@ WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = 'reg_slot
 
 DROP PUBLICATION IF EXISTS reg_pub;
 CREATE PUBLICATION reg_pub FOR TABLE pub_records, seq_ledger;
+
+-- 5. 旧主写围栏（纯本地表，不纳入发布）：切主成功后应用把 fenced 置 true，
+--    触发器即拒绝所有对业务表的迟到写入，防止“接单后挂起、切主后补写旧主”的脑裂。
+CREATE TABLE IF NOT EXISTS write_fence (
+    id          int PRIMARY KEY DEFAULT 1,
+    fenced      boolean NOT NULL DEFAULT false,
+    since_round int,
+    CONSTRAINT write_fence_singleton CHECK (id = 1)
+);
+INSERT INTO write_fence(id, fenced) VALUES (1, false)
+ON CONFLICT (id) DO NOTHING;
+
+CREATE OR REPLACE FUNCTION reg_write_fence_guard() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM write_fence WHERE id = 1 AND fenced) THEN
+        RAISE EXCEPTION 'old primary write fence is armed (round %)',
+            COALESCE((SELECT since_round FROM write_fence WHERE id = 1), 0)
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END $$;
+
+DO $$
+DECLARE t text;
+BEGIN
+    FOREACH t IN ARRAY ARRAY['pub_records', 'seq_ledger'] LOOP
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_trigger
+            WHERE tgname = 'trg_reg_write_fence_' || t
+        ) THEN
+            EXECUTE format(
+                'CREATE TRIGGER trg_reg_write_fence_%I '
+                'BEFORE INSERT OR UPDATE OR DELETE ON %I '
+                'FOR EACH ROW EXECUTE FUNCTION reg_write_fence_guard()', t, t);
+        END IF;
+    END LOOP;
+END $$;

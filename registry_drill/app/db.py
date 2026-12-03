@@ -2,11 +2,21 @@
 from __future__ import annotations
 
 import os
+import threading
 from contextlib import contextmanager
 
 import psycopg
 import psycopg_pool
 from psycopg.rows import dict_row
+
+# 多进程（测试并行起多个演练页实例）同时幂等建对象时，
+# CREATE OR REPLACE FUNCTION 会争用系统目录行（tuple concurrently updated），
+# 用一把跨线程的进程内锁 + 会话级咨询锁串行化初始化。
+_SCHEMA_LOCK = threading.Lock()
+
+
+class WriteFenceError(Exception):
+    """旧主写围栏已武装：迟到请求被明确退回，不允许再写旧主。"""
 
 PRIMARY_DSN = os.environ.get(
     "PRIMARY_DSN", "host=127.0.0.1 port=5544 dbname=registry user=drill password=drill"
@@ -14,6 +24,13 @@ PRIMARY_DSN = os.environ.get(
 SUB_DSN = os.environ.get(
     "SUB_DSN", "host=127.0.0.1 port=5545 dbname=registry user=drill password=drill"
 )
+
+# 演练故障注入（仅测试时通过环境变量开启，默认关闭，正常页面不受影响）：
+#   FAULT_STALL=write     /write 在接单登记后、开事务发号前挂起 FAULT_STALL_SEC 秒
+#   FAULT_STALL=rollback  /rollback_take 同理
+#   FAULT_STALL=both      两类请求都挂起
+FAULT_STALL_KIND = os.environ.get("FAULT_STALL", "")
+FAULT_STALL_SEC = float(os.environ.get("FAULT_STALL_SEC", "3"))
 
 # 应用幂等初始化用的建表/发布语句（与 sql/ 下的 init 脚本保持同构，
 # 供无 Docker、由 scripts/dev_run.sh 拉起的裸实例使用）。
@@ -43,6 +60,56 @@ CREATE TABLE IF NOT EXISTS switchover_log (
     detail       text,
     created_at   timestamptz NOT NULL DEFAULT now()
 );
+
+-- 旧主写围栏（只建在旧主、纯本地、不发布）：
+-- 切主成功后把 fenced 置为 1，触发器即拒绝一切对两张业务表的写操作，
+-- 兜住“接单后挂起、切主成功后才补写旧主”的迟到请求（应用层在途登记之外的第二道闸）。
+CREATE TABLE IF NOT EXISTS write_fence (
+    id          int PRIMARY KEY DEFAULT 1,
+    fenced      boolean NOT NULL DEFAULT false,
+    since_round int,
+    CONSTRAINT write_fence_singleton CHECK (id = 1)
+);
+INSERT INTO write_fence(id, fenced) VALUES (1, false)
+ON CONFLICT (id) DO NOTHING;
+"""
+
+# 围栏触发函数：对 pub_records / seq_ledger 的任何写操作，
+# 一旦 write_fence.fenced=true 就抛 check_violation 拒绝。
+# 注意：BEFORE 行级触发器必须 RETURN NEW 才能正常放行写入，
+# RETURN NULL 会让该行被静默跳过（吞数据）。
+FENCE_FUNCTION_SQL = """
+CREATE OR REPLACE FUNCTION reg_write_fence_guard() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM write_fence WHERE id = 1 AND fenced) THEN
+        RAISE EXCEPTION 'old primary write fence is armed (round %)',
+            COALESCE((SELECT since_round FROM write_fence WHERE id = 1), 0)
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END $$;
+"""
+
+# 围栏触发器：对 pub_records / seq_ledger 的任何写操作，
+# 一旦 write_fence.fenced=true 就抛 check_violation 拒绝。
+# 触发器名按表区分（pg_trigger 同名判断会让第二张表漏建）。
+FENCE_TRIGGER_SQL = """
+DO $$
+DECLARE t text;
+BEGIN
+    FOREACH t IN ARRAY ARRAY['pub_records', 'seq_ledger'] LOOP
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_trigger
+            WHERE tgname = 'trg_reg_write_fence_' || t
+        ) THEN
+            EXECUTE format(
+                'CREATE TRIGGER trg_reg_write_fence_%I '
+                'BEFORE INSERT OR UPDATE OR DELETE ON %I '
+                'FOR EACH ROW EXECUTE FUNCTION reg_write_fence_guard()', t, t);
+        END IF;
+    END LOOP;
+END $$;
 """
 
 
@@ -86,9 +153,41 @@ class DB:
 
     # ---------- 幂等建库（裸实例场景） ----------
     def ensure_schema(self) -> None:
+        # 进程内锁 + pg_advisory_lock（按库区分 key）双重串行化，
+        # 避免多实例并发 CREATE OR REPLACE 触发 tuple concurrently updated。
+        with _SCHEMA_LOCK, self.conn() as c:
+            c.execute("SELECT pg_advisory_lock(91011)")
+            try:
+                c.execute(SCHEMA_SQL)
+                c.execute(FENCE_FUNCTION_SQL)
+                c.execute(FENCE_TRIGGER_SQL)
+                c.commit()
+            finally:
+                c.execute("SELECT pg_advisory_unlock(91011)")
+                c.commit()
+
+    # ---------- 旧主写围栏 ----------
+    def arm_write_fence(self, round_no: int) -> None:
+        """切主成功后武装旧主围栏：此后任何对业务表的写都被触发器拒绝。"""
         with self.conn() as c:
-            c.execute(SCHEMA_SQL)
+            c.execute(
+                "UPDATE write_fence SET fenced = true, since_round = %s WHERE id = 1",
+                (round_no,),
+            )
             c.commit()
+
+    def disarm_write_fence(self) -> None:
+        with self.conn() as c:
+            c.execute(
+                "UPDATE write_fence SET fenced = false, since_round = NULL WHERE id = 1"
+            )
+            c.commit()
+
+    def write_fence_armed(self) -> bool:
+        with self.conn() as c, c.cursor() as cur:
+            cur.execute("SELECT fenced FROM write_fence WHERE id = 1")
+            row = cur.fetchone()
+            return bool(row and row[0])
 
     # ---------- 发布 / 订阅 ----------
     def ensure_publication(self) -> None:
@@ -140,42 +239,59 @@ class DB:
 
     # ---------- 写入 ----------
     def insert_record(self, content: str, writer: str) -> int:
-        """正常写入：同一事务内取号、登记台账、落记录，全部提交。"""
-        with self.conn() as c, c.cursor() as cur:
-            cur.execute("SELECT nextval('reg_seq')")
-            new_id = cur.fetchone()[0]
-            cur.execute(
-                "INSERT INTO seq_ledger(seq_value, kind, note) VALUES (%s,'committed',%s)",
-                (new_id, f"record {new_id}"),
-            )
-            cur.execute(
-                "INSERT INTO pub_records(id, content, written_by) VALUES (%s,%s,%s)",
-                (new_id, content, writer),
-            )
-            c.commit()
-            return new_id
+        """正常写入：同一事务内取号、登记台账、落记录，全部提交。
+        若旧主围栏已武装（切主已成功），明确抛 WriteFenceError 退回，不写任何数据。"""
+        try:
+            with self.conn() as c, c.cursor() as cur:
+                cur.execute("SELECT nextval('reg_seq')")
+                new_id = cur.fetchone()[0]
+                cur.execute(
+                    "INSERT INTO seq_ledger(seq_value, kind, note) VALUES (%s,'committed',%s)",
+                    (new_id, f"record {new_id}"),
+                )
+                cur.execute(
+                    "INSERT INTO pub_records(id, content, written_by) VALUES (%s,%s,%s)",
+                    (new_id, content, writer),
+                )
+                c.commit()
+                return new_id
+        except psycopg.Error as exc:
+            if self._is_fence_violation(exc):
+                raise WriteFenceError(str(exc).strip()) from exc
+            raise
 
     def rollback_take_number(self, note: str = "模拟取号后回滚") -> int:
         """模拟取号后回滚：
         第一笔事务取号并故意回滚（pub_records 不落任何记录）；
         第二笔独立事务把这个号以 rolled_back 记入台账并提交，
         使“曾经发出过的号”可随逻辑复制到达订阅库。
-        """
-        with self.conn() as c, c.cursor() as cur:
-            cur.execute("SELECT nextval('reg_seq')")
-            rolled_id = cur.fetchone()[0]
-            cur.execute(
-                "INSERT INTO pub_records(id, content, written_by) VALUES (%s,%s,%s)",
-                (rolled_id, "本笔将回滚，不应出现在任何库", "rolled_back_tx"),
-            )
-            c.rollback()
-        with self.conn() as c, c.cursor() as cur:
-            cur.execute(
-                "INSERT INTO seq_ledger(seq_value, kind, note) VALUES (%s,'rolled_back',%s)",
-                (rolled_id, note),
-            )
-            c.commit()
-        return rolled_id
+        围栏武装后两笔事务都会被拒，抛 WriteFenceError 且不消耗任何号。"""
+        try:
+            with self.conn() as c, c.cursor() as cur:
+                cur.execute("SELECT nextval('reg_seq')")
+                rolled_id = cur.fetchone()[0]
+                cur.execute(
+                    "INSERT INTO pub_records(id, content, written_by) VALUES (%s,%s,%s)",
+                    (rolled_id, "本笔将回滚，不应出现在任何库", "rolled_back_tx"),
+                )
+                c.rollback()
+            with self.conn() as c, c.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO seq_ledger(seq_value, kind, note) VALUES (%s,'rolled_back',%s)",
+                    (rolled_id, note),
+                )
+                c.commit()
+            return rolled_id
+        except psycopg.Error as exc:
+            if self._is_fence_violation(exc):
+                raise WriteFenceError(str(exc).strip()) from exc
+            raise
+
+    @staticmethod
+    def _is_fence_violation(exc: psycopg.Error) -> bool:
+        """识别围栏触发器抛出的拒绝（SQLSTATE 23514，消息含 write fence）。"""
+        sqlstate = getattr(exc, "sqlstate", None)
+        return sqlstate == "23514" and "write fence" in str(exc)
 
     # ---------- 读数 ----------
     def list_records(self) -> list[dict]:
@@ -300,6 +416,10 @@ class DB:
 
     def reset_business_data(self) -> None:
         with self.conn() as c:
+            # 先解除围栏，避免历史武装状态影响新一轮演练
+            c.execute(
+                "UPDATE write_fence SET fenced = false, since_round = NULL WHERE id = 1"
+            )
             c.execute("TRUNCATE pub_records RESTART IDENTITY")
             c.execute("TRUNCATE seq_ledger RESTART IDENTITY")
             c.execute("TRUNCATE switchover_log RESTART IDENTITY")

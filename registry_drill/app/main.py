@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import os
+import time
 
 from flask import Flask, flash, redirect, render_template, request
 
-from .db import DB, PRIMARY_DSN, SUB_DSN
-from .switchover import SwitchoverManager
+from .db import DB, PRIMARY_DSN, SUB_DSN, FAULT_STALL_KIND, FAULT_STALL_SEC, WriteFenceError
+from .switchover import SwitchoverManager, RejectedDuringStopWrite
 
 app = Flask(__name__)
 app.secret_key = "registry-drill-local-secret"
@@ -104,36 +105,71 @@ def index():
     return render_template("index.html", snap=snap, info=info, errors=errors)
 
 
+def _maybe_stall(kind: str) -> None:
+    """演练故障注入：请求已接单（在途已登记）、但在开事务发号前挂起。
+    仅当 FAULT_STALL 环境变量匹配时生效，用于复现切主并发交错。"""
+    if FAULT_STALL_KIND in (kind, "both"):
+        time.sleep(FAULT_STALL_SEC)
+
+
 @app.route("/write", methods=["POST"])
 def write_record():
     content = (request.form.get("content") or "").strip() or "(空内容)"
-    if not mgr.state.accepting_writes:
-        flash("当前处于切主停写窗口（waiting），两库均不接受写入", "error")
-        return redirect("/")
-    target = mgr.current_writer_db()
+    # 接单即登记在途；若正处停写窗口，在发号前明确退回
     try:
+        req_id = mgr.begin_request("write", detail=content[:30])
+    except RejectedDuringStopWrite as exc:
+        flash(f"停写窗口拒绝新登记（发号前退回）：{exc}", "error")
+        return redirect("/")
+    try:
+        _maybe_stall("write")
+        target = mgr.current_writer_db()
         new_id = target.insert_record(content, mgr.state.writer)
         flash(f"已写入 {target.name}，编号 {new_id}（去向: {mgr.state.writer}）", "ok")
+    except WriteFenceError as exc:
+        # 迟到请求被旧主围栏拒绝：明确退回，不产生任何编号/记录
+        flash(
+            f"该请求已被旧主写围栏退回（切主已完成，旧主不再接受写入）：{exc}；"
+            "请以新主为写入目标重试。",
+            "error",
+        )
+    except RejectedDuringStopWrite as exc:
+        flash(f"停写窗口拒绝写入（发号前退回）：{exc}", "error")
     except Exception as exc:
         flash(f"写入失败: {exc}", "error")
+    finally:
+        mgr.end_request(req_id)
     return redirect("/")
 
 
 @app.route("/rollback_take", methods=["POST"])
 def rollback_take():
-    if not mgr.state.accepting_writes:
-        flash("当前处于切主停写窗口（waiting），不能取号", "error")
-        return redirect("/")
-    target = mgr.current_writer_db()
     try:
+        req_id = mgr.begin_request("rollback_take", detail="模拟取号后回滚")
+    except RejectedDuringStopWrite as exc:
+        flash(f"停写窗口拒绝取号（发号前退回）：{exc}", "error")
+        return redirect("/")
+    try:
+        _maybe_stall("rollback")
+        target = mgr.current_writer_db()
         rid = target.rollback_take_number()
         flash(
             f"已在 {target.name} 模拟取号 {rid} 后回滚：pub_records 无此记录，"
             f"台账以 rolled_back 留痕（切主时新主序列必须越过它）",
             "warn",
         )
+    except WriteFenceError as exc:
+        flash(
+            f"该取号请求已被旧主写围栏退回（切主已完成，旧主不再发号）：{exc}；"
+            "请以新主为写入目标重试。",
+            "error",
+        )
+    except RejectedDuringStopWrite as exc:
+        flash(f"停写窗口拒绝取号（发号前退回）：{exc}", "error")
     except Exception as exc:
         flash(f"回滚取号失败: {exc}", "error")
+    finally:
+        mgr.end_request(req_id)
     return redirect("/")
 
 
