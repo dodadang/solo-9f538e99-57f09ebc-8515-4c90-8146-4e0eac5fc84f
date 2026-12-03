@@ -1,0 +1,80 @@
+# 发布登记演练：网页 + 旧主 PostgreSQL（逻辑发布）+ 订阅库 PostgreSQL
+#
+#   db_primary  : 旧主库，wal_level=logical，承载 publication reg_pub
+#   db_sub      : 订阅库，承载 subscription reg_sub，切主成功后成为新主
+#   web         : Flask + psycopg(3) 演练页
+#
+# 演练页: http://localhost:8000
+services:
+  db_primary:
+    image: postgres:15
+    container_name: reg_primary
+    environment:
+      POSTGRES_USER: drill
+      POSTGRES_PASSWORD: drill
+      POSTGRES_DB: registry
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_replication_slots=10
+      - -c
+      - hot_standby=on
+    ports:
+      - "5544:5432"
+    volumes:
+      - ./sql/primary_init.sql:/docker-entrypoint-initdb.d/01_primary_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U drill -d registry"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  db_sub:
+    image: postgres:15
+    container_name: reg_sub
+    environment:
+      POSTGRES_USER: drill
+      POSTGRES_PASSWORD: drill
+      POSTGRES_DB: registry
+    # 订阅库需要足够的 replication slots/wal_senders，切主后它要承担主库职责
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_replication_slots=10
+      - -c
+      - hot_standby=on
+    ports:
+      - "5545:5432"
+    volumes:
+      - ./sql/sub_init.sql:/docker-entrypoint-initdb.d/01_sub_init.sql:ro
+    depends_on:
+      db_primary:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U drill -d registry"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  web:
+    build: .
+    container_name: reg_web
+    environment:
+      PRIMARY_DSN: "host=db_primary port=5432 dbname=registry user=drill password=drill"
+      SUB_DSN: "host=db_sub port=5432 dbname=registry user=drill password=drill"
+      FLASK_PORT: "8000"
+    ports:
+      - "8000:8000"
+    depends_on:
+      db_primary:
+        condition: service_healthy
+      db_sub:
+        condition: service_healthy

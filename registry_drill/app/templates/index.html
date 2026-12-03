@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>发布登记 · 逻辑订阅切主演练</title>
+<style>
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; background: #f4f6fa; color: #1f2937; }
+  header { background: #1e3a8a; color: #fff; padding: 14px 24px; }
+  header h1 { margin: 0; font-size: 20px; }
+  .wrap { max-width: 1280px; margin: 18px auto; padding: 0 18px; }
+  .cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 16px; }
+  .card { background: #fff; border-radius: 10px; padding: 14px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  .card .k { font-size: 12px; color: #6b7280; }
+  .card .v { font-size: 18px; font-weight: 600; margin-top: 4px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .panel { background: #fff; border-radius: 10px; padding: 16px; box-shadow: 0 1px 3px rgba(0,0,0,.08); margin-bottom: 14px; }
+  .panel h2 { margin: 0 0 10px; font-size: 16px; border-left: 4px solid #1e3a8a; padding-left: 8px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { border: 1px solid #e5e7eb; padding: 6px 8px; text-align: left; }
+  th { background: #f9fafb; }
+  form { display: inline; }
+  input[type=text], input[type=number] { padding: 7px 9px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; }
+  button { padding: 7px 14px; border: 0; border-radius: 6px; background: #1e3a8a; color: #fff; cursor: pointer; font-size: 13px; margin: 2px 0; }
+  button.gray { background: #475569; }
+  button.amber { background: #b45309; }
+  button.red { background: #b91c1c; }
+  button.green { background: #15803d; }
+  .flash { padding: 9px 14px; border-radius: 8px; margin-bottom: 10px; font-size: 13px; }
+  .flash.ok { background: #dcfce7; color: #166534; }
+  .flash.warn { background: #fef3c7; color: #92400e; }
+  .flash.error { background: #fee2e2; color: #991b1b; }
+  .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .b-idle { background: #e0e7ff; color: #3730a3; }
+  .b-waiting { background: #fef3c7; color: #92400e; }
+  .b-success { background: #dcfce7; color: #166534; }
+  .b-timeout { background: #fee2e2; color: #991b1b; }
+  .muted { color: #6b7280; font-size: 12px; }
+  .mono { font-family: ui-monospace, Menlo, Consolas, monospace; }
+  .tag-old { color: #b45309; font-weight: 600; }
+  .tag-new { color: #15803d; font-weight: 600; }
+  .tag-roll { color: #b91c1c; }
+</style>
+</head>
+<body>
+<header><h1>发布登记 · PostgreSQL 逻辑订阅 / 限时切主演练</h1></header>
+<div class="wrap">
+
+{% with messages = get_flashed_messages(with_categories=true) %}
+  {% for cat, msg in messages %}<div class="flash {{ cat }}">{{ msg }}</div>{% endfor %}
+{% endwith %}
+{% for e in errors %}<div class="flash error">{{ e }}</div>{% endfor %}
+
+<div class="cards">
+  <div class="card"><div class="k">旧主库连接</div><div class="v">{% if info.primary_ok %}✅ 正常{% else %}❌ 异常{% endif %}</div></div>
+  <div class="card"><div class="k">订阅库连接</div><div class="v">{% if info.sub_ok %}✅ 正常{% else %}❌ 异常{% endif %}</div></div>
+  <div class="card"><div class="k">订阅 reg_sub 状态</div><div class="v">
+    {% if info.sub_enabled is none %}<span class="muted">无订阅（可能已转正）</span>
+    {% elif info.sub_enabled %}<span class="badge b-success">启用 ENABLED</span>
+    {% else %}<span class="badge b-timeout">暂停 DISABLED</span>{% endif %}
+  </div></div>
+  <div class="card"><div class="k">当前写入去向</div><div class="v">
+    {% if snap.writer == 'new_primary' %}<span class="tag-new">新主（订阅库）</span>
+    {% elif snap.phase == 'waiting' %}<span class="badge b-waiting">停写中</span>
+    {% else %}<span class="tag-old">旧主</span>{% endif %}
+  </div></div>
+</div>
+
+<div class="panel">
+  <h2>值班操作</h2>
+  <form method="post" action="/write">
+    <input type="text" name="content" placeholder="发布记录内容" size="28" required>
+    <button type="submit">写入发布记录</button>
+  </form>
+  <form method="post" action="/rollback_take">
+    <button type="button" class="amber" onclick="this.form.submit()">模拟取号后回滚</button>
+  </form>
+  <form method="post" action="/subscription/pause">
+    <button class="red" type="submit">暂停订阅</button>
+  </form>
+  <form method="post" action="/subscription/resume">
+    <button class="green" type="submit">恢复订阅</button>
+  </form>
+  <form method="post" action="/switchover/start">
+    切主时限 <input type="number" name="deadline_ms" value="5000" min="50" step="100" style="width:110px"> ms
+    <button class="amber" type="submit">发起限时切主</button>
+  </form>
+  <form method="post" action="/reset">
+    <button class="gray" type="submit">重置演练</button>
+  </form>
+  <p class="muted">提示：暂停订阅后再发起一个很短时限的切主，即可制造“追平超时”；恢复订阅并等待追平后，可验证超时轮次不会翻案。</p>
+</div>
+
+<div class="panel">
+  <h2>切主状态机</h2>
+  <div class="cards" style="margin-bottom:6px">
+    <div class="card"><div class="k">阶段</div><div class="v"><span class="badge b-{{ snap.phase }}">{{ snap.phase }}</span></div></div>
+    <div class="card"><div class="k">轮次</div><div class="v">{{ snap.round }}</div></div>
+    <div class="card"><div class="k">时限 / 停写时长</div><div class="v">{{ snap.deadline_ms }} ms / {% if snap.stopped_ms is not none %}{{ snap.stopped_ms }} ms{% else %}—{% endif %}</div></div>
+    <div class="card"><div class="k">旧主最大已发号 → 新主首号</div><div class="v">{% if snap.max_issued is not none %}{{ snap.max_issued }} → {{ snap.next_id_promised }}{% else %}—{% endif %}</div></div>
+  </div>
+  <p class="muted">停写点 LSN: <span class="mono">{{ snap.target_lsn or '—' }}</span> ｜
+     终态订阅 LSN: <span class="mono">{{ snap.sub_lsn_at_end or '—' }}</span> ｜
+     开始: {{ snap.started_at or '—' }} ｜ 结束: {{ snap.ended_at or '—' }}</p>
+  <p>{{ snap.detail }}</p>
+  {% if snap.history %}
+  <table>
+    <tr><th>轮次</th><th>结果</th><th>时限(ms)</th><th>停写(ms)</th><th>停写点LSN</th><th>订阅端LSN</th><th>最大已发号</th><th>说明</th></tr>
+    {% for h in snap.history %}
+    <tr>
+      <td>{{ h.round }}</td>
+      <td><span class="badge b-{{ h.result }}">{{ h.result }}</span></td>
+      <td>{{ h.deadline_ms }}</td><td>{{ h.stopped_ms }}</td>
+      <td class="mono">{{ h.target_lsn }}</td><td class="mono">{{ h.sub_lsn_at_end }}</td>
+      <td>{{ h.max_issued if h.max_issued is not none else '—' }}</td>
+      <td>{{ h.detail }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+</div>
+
+<div class="panel">
+  <h2>复制延迟（旧主视角）</h2>
+  <table>
+    <tr><th>槽名</th><th>插件</th><th>类型</th><th>active</th><th>confirmed_flush_lsn</th><th>current_lsn</th><th>延迟字节</th></tr>
+    {% for r in info.lag_rows %}
+    <tr><td class="mono">{{ r.slot_name }}</td><td>{{ r.plugin }}</td><td>{{ r.slot_type }}</td>
+        <td>{{ r.active }}</td><td class="mono">{{ r.confirmed_flush_lsn }}</td>
+        <td class="mono">{{ r.current_lsn }}</td><td>{{ r.lag_bytes }}</td></tr>
+    {% else %}<tr><td colspan="7" class="muted">无复制槽信息</td></tr>{% endfor %}
+  </table>
+  <p class="muted">旧主 current LSN: <span class="mono">{{ info.primary_lsn or '—' }}</span> ｜
+     订阅回放 LSN: <span class="mono">{{ info.sub_lsn or '—' }}</span></p>
+</div>
+
+<div class="grid2">
+  <div class="panel">
+    <h2>旧主库 pub_records（{{ info.primary_records|length }} 条，最大已发号 {{ info.primary_max_issued }}）</h2>
+    <table>
+      <tr><th>id</th><th>content</th><th>written_by</th><th>created_at</th></tr>
+      {% for r in info.primary_records %}
+      <tr><td>{{ r.id }}</td><td>{{ r.content }}</td><td>{{ r.written_by }}</td><td>{{ r.created_at.strftime('%H:%M:%S.%f')[:-3] }}</td></tr>
+      {% else %}<tr><td colspan="4" class="muted">无记录</td></tr>{% endfor %}
+    </table>
+    <h2 style="margin-top:14px">取号台账 seq_ledger（{{ info.primary_ledger|length }} 条）</h2>
+    <table>
+      <tr><th>seq_value</th><th>kind</th><th>note</th></tr>
+      {% for r in info.primary_ledger %}
+      <tr><td>{{ r.seq_value }}</td>
+          <td class="{% if r.kind == 'rolled_back' %}tag-roll{% endif %}">{{ r.kind }}</td>
+          <td>{{ r.note }}</td></tr>
+      {% else %}<tr><td colspan="3" class="muted">无台账</td></tr>{% endfor %}
+    </table>
+  </div>
+
+  <div class="panel">
+    <h2>订阅库 pub_records（{{ info.sub_records|length }} 条，最大已发号 {{ info.sub_max_issued }}）</h2>
+    <table>
+      <tr><th>id</th><th>content</th><th>written_by</th><th>created_at</th></tr>
+      {% for r in info.sub_records %}
+      <tr><td>{{ r.id }}</td><td>{{ r.content }}</td><td>{{ r.written_by }}</td><td>{{ r.created_at.strftime('%H:%M:%S.%f')[:-3] }}</td></tr>
+      {% else %}<tr><td colspan="4" class="muted">无记录</td></tr>{% endfor %}
+    </table>
+    <h2 style="margin-top:14px">取号台账 seq_ledger（{{ info.sub_ledger|length }} 条）</h2>
+    <table>
+      <tr><th>seq_value</th><th>kind</th><th>note</th></tr>
+      {% for r in info.sub_ledger %}
+      <tr><td>{{ r.seq_value }}</td>
+          <td class="{% if r.kind == 'rolled_back' %}tag-roll{% endif %}">{{ r.kind }}</td>
+          <td>{{ r.note }}</td></tr>
+      {% else %}<tr><td colspan="3" class="muted">无台账</td></tr>{% endfor %}
+    </table>
+  </div>
+</div>
+
+<p class="muted">说明：switchover_log 不纳入逻辑发布，仅存在于各库本地；页面顶部状态机保存在应用内存中，重置或重启后归零。</p>
+</div>
+</body>
+</html>
